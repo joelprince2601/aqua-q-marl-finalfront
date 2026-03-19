@@ -359,12 +359,26 @@ export class OceanAgent {
     return { ...this.state };
   }
 
+  public getModel(): THREE.Group | null {
+    return this.model;
+  }
+
+  public getDirection(): THREE.Vector3 {
+    return this.direction.clone();
+  }
+
   public rechargeBattery(amount: number) {
     this.state.battery = Math.min(1, this.state.battery + amount);
   }
 
   public addReward(amount: number) {
     this.state.reward += amount;
+  }
+
+  public syncState(reward: number, steps: number, mode: AgentState['mode']) {
+    this.state.reward = reward;
+    this.state.steps = steps;
+    this.state.mode = mode;
   }
 
   public dispose() {

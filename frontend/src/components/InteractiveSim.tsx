@@ -10,7 +10,7 @@ import axios from 'axios';
 import { LAYERS } from '../lib/constants';
 import { Globe } from 'lucide-react';
 
-export function InteractiveSim() {
+export function InteractiveSim({ data }: { data?: any }) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -30,6 +30,12 @@ export function InteractiveSim() {
   const getYFunctionRef = useRef<((x: number, z: number) => number) | null>(null);
   const agentsRef = useRef<OceanAgent[]>([]);
   const [agentStates, setAgentStates] = useState<AgentState[]>([]);
+  const dataRef = useRef<any>(data);
+  const teleportToIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
 
   useEffect(() => {
     if (!mountRef.current) return;
@@ -267,6 +273,33 @@ export function InteractiveSim() {
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
+    // Raycast clicking
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+    const handleCanvasClick = (event: MouseEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(mouse, camera);
+      const models = agentsRef.current.map(a => a.getModel()).filter(Boolean) as THREE.Object3D[];
+      const intersects = raycaster.intersectObjects(models, true);
+
+      if (intersects.length > 0) {
+        let hitObj: THREE.Object3D | null = intersects[0].object;
+        while (hitObj && !models.includes(hitObj)) {
+          hitObj = hitObj.parent;
+        }
+        if (hitObj) {
+          const hitAgent = agentsRef.current.find(a => a.getModel() === hitObj);
+          if (hitAgent) {
+            teleportToIdRef.current = hitAgent.getState().id;
+          }
+        }
+      }
+    };
+    renderer.domElement.addEventListener('click', handleCanvasClick);
+
     // Keyboard controls
     const keys = keysRef.current;
     const moveSpeed = 100; // 1 block per second (100 units per second)
@@ -319,6 +352,24 @@ export function InteractiveSim() {
       }
       if (keys['ArrowRight']) {
         camera.rotateY(-rotateSpeed);
+      }
+
+      // Handle teleportation lock trigger
+      if (teleportToIdRef.current !== null) {
+        const agentTarget = agentsRef.current.find((a) => a.getState().id === teleportToIdRef.current);
+        if (agentTarget) {
+          const pos = agentTarget.getState().position;
+          const dir = agentTarget.getDirection();
+
+          // Go to their position but slightly bumped up for POV
+          camera.position.set(pos.x, pos.y + 120, pos.z);
+
+          // Look forward in the direction they are traveling
+          const lookPos = pos.clone().add(dir.multiplyScalar(200));
+          lookPos.y = camera.position.y; // Keep horizon level
+          camera.lookAt(lookPos);
+        }
+        teleportToIdRef.current = null;
       }
 
       // Movement vector
@@ -405,69 +456,36 @@ export function InteractiveSim() {
         visualizerRef.current.updateAnimations();
       }
 
-      // Update agents with pathfinding to visit markers
+      // Update agents with pathfinding reflecting exactly live simulation data
       if (getY && visualizerRef.current) {
-        const visualizer = visualizerRef.current;
-        agentsRef.current.forEach((agent) => {
-          agent.update(delta, getY);
+        const liveAgents = dataRef.current?.agents || [];
 
-          // If agent has no target and no path, calculate new path to nearest unvisited marker
-          const state = agent.getState();
-          if (!state.target && agent.pathQueue.length === 0) {
-            const markerPositions = visualizer.getMarkerPositions();
-            const visitedMarkers = agent.getVisitedMarkers();
+        agentsRef.current.forEach((agent, idx) => {
+          const liveAgent = liveAgents[idx];
 
-            if (markerPositions.length > 0) {
-              // Find nearest unvisited marker using nearest neighbor algorithm
-              interface NearestMarker {
-                position: THREE.Vector3;
-                index: number;
-              }
-              let nearest: NearestMarker | null = null;
-              let minDistance = Infinity;
+          if (liveAgent) {
+            // Live agent coordinates mapping
+            // Sim grid is 50x50. Map centers them over WorldWidth (128x128)
+            const targetX = (liveAgent.c - 25) * 100;
+            const targetZ = (liveAgent.r - 25) * 100;
+            const state = agent.getState();
 
-              markerPositions.forEach((markerPos, index) => {
-                if (visitedMarkers.has(index)) return;
-
-                const distance = state.position.distanceTo(markerPos);
-                if (distance < minDistance) {
-                  minDistance = distance;
-                  nearest = { position: markerPos.clone(), index };
-                }
-              });
-
-              if (nearest !== null) {
-                // Create a path to this marker (could add intermediate waypoints for smoother path)
-                const nearestMarker: NearestMarker = nearest;
-                const path = [nearestMarker.position];
-                agent.setPath(path);
-                agent.markMarkerVisited(nearestMarker.index);
-              } else {
-                // All markers visited, reset and start over
-                agent.visitedMarkers.clear();
-                // Find nearest marker again
-                const allMarkers = visualizer.getMarkerPositions();
-                if (allMarkers.length > 0) {
-                  let nearestReset: NearestMarker | null = null;
-                  let minDistReset = Infinity;
-
-                  allMarkers.forEach((markerPos, index) => {
-                    const distance = state.position.distanceTo(markerPos);
-                    if (distance < minDistReset) {
-                      minDistReset = distance;
-                      nearestReset = { position: markerPos.clone(), index };
-                    }
-                  });
-
-                  if (nearestReset !== null) {
-                    const resetMarker: NearestMarker = nearestReset;
-                    agent.setPath([resetMarker.position]);
-                    agent.markMarkerVisited(resetMarker.index);
-                  }
-                }
-              }
+            // Re-target only if needed to avoid stuttering walk animations
+            if (!state.target || Math.abs(state.target.x - targetX) > 10 || Math.abs(state.target.z - targetZ) > 10) {
+              agent.setTarget(new THREE.Vector3(targetX, state.position.y, targetZ));
             }
+
+            // Inject true backend state 
+            agent.rechargeBattery(liveAgent.battery - state.battery); // Diff sync
+            let moveMode: AgentState['mode'] = "Idle";
+            if (liveAgent.status === "NOMINAL") moveMode = "Walking";
+            else if (liveAgent.status.includes("IDLE")) moveMode = "Idle";
+            else moveMode = "Running";
+
+            agent.syncState(liveAgent.reward || 0, liveAgent.steps || 0, moveMode);
           }
+
+          agent.update(delta, getY);
         });
 
         // Update agent states for UI (throttled to avoid too many re-renders)
@@ -492,6 +510,9 @@ export function InteractiveSim() {
 
     // Cleanup
     return () => {
+      if (renderer) {
+        renderer.domElement.removeEventListener('click', handleCanvasClick);
+      }
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
@@ -620,7 +641,11 @@ export function InteractiveSim() {
           <div className="space-y-3">
             {agentStates.length > 0 ? (
               agentStates.map((state, index) => (
-                <div key={index} className="bg-black/40 rounded-2xl p-3 border border-white/5 hover:border-nixtio-primary/30 transition-all group">
+                <div
+                  key={index}
+                  onClick={() => { teleportToIdRef.current = state.id; }}
+                  className="bg-black/40 rounded-2xl p-3 border border-white/5 hover:border-nixtio-primary/30 transition-all group cursor-pointer"
+                >
                   <div className="flex justify-between items-center mb-1">
                     <div className="font-black text-sm text-nixtio-primary/80 group-hover:text-nixtio-primary">AG-{state.id}</div>
                     <div className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/5 text-gray-300">{state.mode}</div>
